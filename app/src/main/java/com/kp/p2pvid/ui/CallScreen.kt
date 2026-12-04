@@ -78,7 +78,9 @@ import com.kp.p2pvid.call.CallUi
 import com.kp.p2pvid.call.CallViewModel
 import com.kp.p2pvid.call.Phase
 import com.kp.p2pvid.ui.theme.P2PColors
+import com.kp.p2pvid.view.Layout
 import com.kp.p2pvid.view.Party
+import com.kp.p2pvid.view.PipAnchor
 import com.kp.p2pvid.view.ViewMode
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
@@ -204,9 +206,22 @@ private fun Stage(
         val short = if (w < h) w else h
         val pipW: Dp
         val pipH: Dp
-        if (w < h) { pipW = short / 3.6f; pipH = pipW * 16 / 9 } else { pipH = short / 3.6f; pipW = pipH * 16 / 9 }
+        if (w < h) { pipW = short / Layout.PIP_DIVISOR; pipH = pipW * 16 / 9 } else { pipH = short / Layout.PIP_DIVISOR; pipW = pipH * 16 / 9 }
         var drag by remember { mutableStateOf(Offset.Zero) }
         val margin = 16.dp
+
+        // Tell the recorder where the PiP is, as a fraction of the room it can move in.
+        val density = LocalDensity.current
+        val anchor = with(density) {
+            val maxX = (w - pipW - margin).toPx()
+            val maxY = (h - pipH - margin * 6).toPx()
+            val x = (maxX + drag.x).coerceIn(margin.toPx(), maxX.coerceAtLeast(margin.toPx()))
+            val y = (maxY + drag.y).coerceIn(margin.toPx() * 4, maxY.coerceAtLeast(margin.toPx() * 4))
+            val roomX = (w - pipW).toPx()
+            val roomY = (h - pipH).toPx()
+            PipAnchor(if (roomX > 0) x / roomX else 1f, if (roomY > 0) y / roomY else 1f)
+        }
+        LaunchedEffect(anchor) { vm.setPipAnchor(anchor) }
 
         val bandH = if (w >= h) h else w * 9 / 16
         val mainModifier = if (dual) {

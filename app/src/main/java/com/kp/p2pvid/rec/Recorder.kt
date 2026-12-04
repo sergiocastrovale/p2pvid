@@ -14,6 +14,7 @@ import com.kp.p2pvid.view.Box
 import com.kp.p2pvid.view.Layout
 import com.kp.p2pvid.view.Tile
 import com.kp.p2pvid.view.Party
+import com.kp.p2pvid.view.PipAnchor
 import com.kp.p2pvid.view.ViewState
 import org.webrtc.EglBase
 import org.webrtc.GlRectDrawer
@@ -34,8 +35,13 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * Video: each incoming frame is copied into a per-party texture right away (so camera and
  * decoder buffers are released immediately), and a 30 fps tick composes the layout from
- * those textures. Audio: the mic callback is the clock; remote PCM is buffered in a FIFO
- * and pulled in step with the mic.
+ * those textures. A frame is encoded on every tick, even if drawing a tile fails.
+ *
+ * Audio: the same tick is the clock. Mic and remote PCM go into FIFOs from whatever
+ * source is live (the pre-call [MicTap], then WebRTC's capture), and each tick encodes
+ * exactly the samples that wall-clock time says are due, a short jitter delay behind.
+ * Missing input becomes silence, so the audio track always exists and stays in sync,
+ * whether or not, or whichever, mic is running.
  */
 class Recorder(
     context: Context,
@@ -53,6 +59,10 @@ class Recorder(
     @Volatile var showOverlay: Boolean = true
     /** No peer yet: draw only the local camera, full canvas. */
     @Volatile var solo: Boolean = false
+    /** Own camera switched off: its tile shows the same dark fill as the screen. */
+    @Volatile var camOn: Boolean = true
+    /** Where the call screen shows the PiP (it can be dragged). */
+    @Volatile var pipAnchor: PipAnchor = PipAnchor.DEFAULT
 
     private val output = MediaOutput.create(context)
     private val muxer = SyncMuxer(output.createMuxer())
@@ -68,10 +78,10 @@ class Recorder(
 
     private val videoEncoder: MediaCodec
     private val audioEncoder: MediaCodec
-    private val audioLock = Any()
-    private var audioClosed = false
+    // Audio timeline; touched only on the GL thread.
     private var audioSamplesWritten = 0L
     private var audioStartUs = -1L
+    private val micFifo = PcmFifo()
     private val remoteFifo = PcmFifo()
 
     private val baseUs = System.nanoTime() / 1000
@@ -129,6 +139,16 @@ class Recorder(
     val remoteSink: VideoSink = FrameTap(self.other)
 
     private fun copyToTexture(party: Party, frame: VideoFrame) {
+        try {
+            copyToTextureOrThrow(party, frame)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "copy $party frame", e)
+        } finally {
+            clearGlErrors() // a failed copy must not poison the next draw
+        }
+    }
+
+    private fun copyToTextureOrThrow(party: Party, frame: VideoFrame) {
         val w = frame.rotatedWidth
         val h = frame.rotatedHeight
         val fbo = fbos.getOrPut(party) { GlTextureFrameBuffer(GLES20.GL_RGBA) }
@@ -145,6 +165,7 @@ class Recorder(
             val start = System.nanoTime()
             runCatching { composeFrame(start) }.onFailure { Log.e(TAG, "compose", it) }
             drain(videoEncoder, SyncMuxer.Track.VIDEO, endOfStream = false)
+            runCatching { pumpAudio() }.onFailure { Log.e(TAG, "audio", it) }
             val elapsedMs = (System.nanoTime() - start) / 1_000_000
             gl.postDelayed(this, (1000L / FPS - elapsedMs).coerceAtLeast(1))
         }
@@ -157,48 +178,81 @@ class Recorder(
     }
 
     private fun composeFrame(nowNs: Long) {
+        clearGlErrors()
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glViewport(0, 0, width, height)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-        val tiles = if (solo) listOf(Tile(self, Box(0, 0, width, height))) else Layout.tiles(view, width, height)
-        for (tile in tiles) {
-            val b = tile.box
-            val glY = height - b.y - b.h
-            if (tile.isPip) {
-                GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
-                if (showOverlay) {
-                    // thin light frame around the picture-in-picture
-                    GLES20.glScissor(b.x - 2, glY - 2, b.w + 4, b.h + 4)
-                    GLES20.glClearColor(1f, 1f, 1f, 0.7f)
-                    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        val tiles = if (solo) listOf(Tile(self, Box(0, 0, width, height)))
+        else Layout.tiles(view, width, height, anchor = pipAnchor)
+        try {
+            for (tile in tiles) {
+                try {
+                    drawTile(tile, nowNs)
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "draw ${tile.party}", e)
+                    clearGlErrors()
                 }
-                GLES20.glClearColor(0f, 0f, 0f, 1f)
-                GLES20.glScissor(b.x, glY, b.w, b.h)
-                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
             }
-            val fbo = fbos[tile.party] ?: continue
-            val fresh = nowNs - (lastFrameNs[tile.party] ?: 0L) < STALE_NS
-            if (!fresh || fbo.width == 0) continue // camera off / stalled → black tile
-
-            val (sx, sy) = Layout.cropScale(fbo.width, fbo.height, b.w, b.h)
-            val mirror = tile.party == self && mirrorLocal
-            val m = Matrix().apply {
-                preTranslate(0.5f, 0.5f)
-                preScale(if (mirror) -sx else sx, sy)
-                preTranslate(-0.5f, -0.5f)
-            }
-            drawer.drawRgb(fbo.textureId, RendererCommon.convertMatrixFromAndroidGraphicsMatrix(m),
-                fbo.width, fbo.height, b.x, glY, b.w, b.h)
+        } finally {
+            // Always hand the encoder a frame, so the video track exists even if a tile fails.
+            GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
+            egl.swapBuffers(nowNs)
         }
-        egl.swapBuffers(nowNs)
+    }
+
+    private fun fill(b: Box, glY: Int, r: Float, g: Float, bl: Float) {
+        GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
+        GLES20.glScissor(b.x, glY, b.w, b.h)
+        GLES20.glClearColor(r, g, bl, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
+    }
+
+    private fun drawTile(tile: Tile, nowNs: Long) {
+        val b = tile.box
+        val glY = height - b.y - b.h
+        if (tile.isPip) {
+            GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
+            if (showOverlay) {
+                // thin light frame around the picture-in-picture
+                GLES20.glScissor(b.x - 2, glY - 2, b.w + 4, b.h + 4)
+                GLES20.glClearColor(1f, 1f, 1f, 0.7f)
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            }
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glScissor(b.x, glY, b.w, b.h)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
+        }
+        if (tile.party == self && !camOn) {
+            fill(b, glY, 0x1A / 255f, 0x1C / 255f, 0x21 / 255f) // same as the screen's camera-off tile
+            return
+        }
+        val fbo = fbos[tile.party] ?: return
+        val fresh = nowNs - (lastFrameNs[tile.party] ?: 0L) < STALE_NS
+        if (!fresh || fbo.width == 0) return // stalled / no video yet → black tile
+
+        val (sx, sy) = Layout.cropScale(fbo.width, fbo.height, b.w, b.h)
+        val mirror = tile.party == self && mirrorLocal
+        val m = Matrix().apply {
+            preTranslate(0.5f, 0.5f)
+            preScale(if (mirror) -sx else sx, sy)
+            preTranslate(-0.5f, -0.5f)
+        }
+        drawer.drawRgb(fbo.textureId, RendererCommon.convertMatrixFromAndroidGraphicsMatrix(m),
+            fbo.width, fbo.height, b.x, glY, b.w, b.h)
+    }
+
+    private fun clearGlErrors() {
+        var guard = 0
+        while (GLES20.glGetError() != GLES20.GL_NO_ERROR && ++guard < 16) Unit
     }
 
     // ---------------- audio ----------------
 
-    /** Remote decoded audio (any rate/channels). */
+    /** Remote decoded audio (any rate/channels). Any thread. */
     fun onRemoteAudio(data: ByteBuffer, bits: Int, rate: Int, channels: Int, frames: Int) {
         if (!running || bits != 16) return
         val shorts = ShortArray(frames * channels)
@@ -206,41 +260,34 @@ class Recorder(
         remoteFifo.write(AudioMix.resample(AudioMix.toMono(shorts, channels), rate))
     }
 
-    /** Raw mic audio; drives the audio clock. */
+    /** Raw mic audio from whichever capture is live. Any thread. */
     fun onMicAudio(pcm: ByteArray, rate: Int, channels: Int) {
         if (!running) return
+        if (!micEnabled) return // the clock fills silence
         val shorts = ShortArray(pcm.size / 2)
         ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(shorts)
-        var mic = AudioMix.resample(AudioMix.toMono(shorts, channels), rate)
-        if (!micEnabled) mic = ShortArray(mic.size)
-        val mixed = AudioMix.mix(mic, remoteFifo.read(mic.size))
-        synchronized(audioLock) {
-            if (audioClosed) return
-            val nowUs = System.nanoTime() / 1000 - baseUs
-            if (audioStartUs < 0) audioStartUs = nowUs
-            fillGap(nowUs - mixed.size * 1_000_000L / AudioMix.RATE)
-            queueAudio(mixed, audioStartUs + audioSamplesWritten * 1_000_000L / AudioMix.RATE, eos = false)
-            audioSamplesWritten += mixed.size
-            drain(audioEncoder, SyncMuxer.Track.AUDIO, endOfStream = false)
-        }
+        micFifo.write(AudioMix.resample(AudioMix.toMono(shorts, channels), rate))
     }
 
     /**
-     * The mic source can pause (handing over from [MicTap] to WebRTC's capture when the
-     * peer joins). Pad with silence so audio stays in sync with the wall-clock video.
+     * Encodes every sample due by wall-clock time, [JITTER_US] behind now so input that
+     * arrives in bursts is already buffered. GL thread.
      */
-    private fun fillGap(chunkStartUs: Long) {
-        val writtenUs = audioStartUs + audioSamplesWritten * 1_000_000L / AudioMix.RATE
-        if (chunkStartUs - writtenUs < MAX_GAP_US) return
-        var missing = ((chunkStartUs - writtenUs) * AudioMix.RATE / 1_000_000L).toInt()
-        val silence = ShortArray(1024)
-        while (missing > 0) {
-            val n = minOf(missing, silence.size)
-            queueAudio(if (n == silence.size) silence else ShortArray(n), audioStartUs + audioSamplesWritten * 1_000_000L / AudioMix.RATE, eos = false)
+    private fun pumpAudio() {
+        val nowUs = System.nanoTime() / 1000 - baseUs
+        if (audioStartUs < 0) audioStartUs = nowUs
+        val dueUs = nowUs - JITTER_US - audioStartUs
+        if (dueUs <= 0) return
+        var due = (dueUs * AudioMix.RATE / 1_000_000L - audioSamplesWritten).toInt()
+        if (due <= 0) return
+        while (due > 0) {
+            val n = minOf(due, AudioMix.RATE / 2)
+            val mixed = AudioMix.mix(micFifo.read(n, MAX_BACKLOG), remoteFifo.read(n, MAX_BACKLOG))
+            queueAudio(mixed, audioStartUs + audioSamplesWritten * 1_000_000L / AudioMix.RATE, eos = false)
             audioSamplesWritten += n
-            missing -= n
-            drain(audioEncoder, SyncMuxer.Track.AUDIO, endOfStream = false)
+            due -= n
         }
+        drain(audioEncoder, SyncMuxer.Track.AUDIO, endOfStream = false)
     }
 
     private fun queueAudio(samples: ShortArray, ptsUs: Long, eos: Boolean) {
@@ -297,21 +344,24 @@ class Recorder(
                 drain(videoEncoder, SyncMuxer.Track.VIDEO, endOfStream = true)
             }.onFailure { error = it }
             runCatching {
-                synchronized(audioLock) {
-                    audioClosed = true
-                    if (audioStartUs >= 0) {
-                        queueAudio(ShortArray(0), audioStartUs + audioSamplesWritten * 1_000_000L / AudioMix.RATE, eos = true)
-                        drain(audioEncoder, SyncMuxer.Track.AUDIO, endOfStream = true)
-                    }
-                }
+                if (audioStartUs < 0) audioStartUs = System.nanoTime() / 1000 - baseUs
+                queueAudio(ShortArray(0), audioStartUs + audioSamplesWritten * 1_000_000L / AudioMix.RATE, eos = true)
+                drain(audioEncoder, SyncMuxer.Track.AUDIO, endOfStream = true)
             }.onFailure { error = error ?: it }
+            val missing = muxer.missingTracks()
             val wrote = runCatching { muxer.finish() }.getOrElse { error = error ?: it; false }
+            if (!wrote && error == null) {
+                error = IllegalStateException(
+                    if (missing.isEmpty()) "nothing recorded"
+                    else "no ${missing.joinToString(" or ") { it.name.lowercase() }} was produced",
+                )
+            }
             runCatching { videoEncoder.release() }
             runCatching { audioEncoder.release() }
             runCatching { fbos.values.forEach { it.release() } }
             runCatching { drawer.release(); frameDrawer.release(); egl.release() }
             if (wrote) output.publish(System.currentTimeMillis() - output.startedAtMs, width, height) else output.discard()
-            onFinished(if (wrote) output.displayName else null, if (wrote) null else (error ?: IllegalStateException("nothing recorded")))
+            onFinished(if (wrote) output.displayName else null, if (wrote) null else error)
             thread.quitSafely()
         }
     }
@@ -320,7 +370,10 @@ class Recorder(
         private const val TAG = "Recorder"
         const val FPS = 30
         private const val STALE_NS = 1_000_000_000L
-        private const val MAX_GAP_US = 200_000L
+        /** Audio is encoded this far behind real time, so bursty input is already buffered. */
+        private const val JITTER_US = 120_000L
+        /** FIFO backlog beyond this is dropped, so clock drift can't build up latency. */
+        private const val MAX_BACKLOG = AudioMix.RATE / 4
     }
 }
 
@@ -333,6 +386,8 @@ class SyncMuxer(private val muxer: MediaMuxer) {
     private val pending = ArrayList<Triple<Track, ByteBuffer, MediaCodec.BufferInfo>>()
     private var started = false
     private var samples = 0
+
+    @Synchronized fun missingTracks(): List<Track> = Track.entries.filter { it !in ids }
 
     @Synchronized fun addTrack(track: Track, format: MediaFormat) {
         if (started || track in ids) return

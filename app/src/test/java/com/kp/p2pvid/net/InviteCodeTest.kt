@@ -27,6 +27,8 @@ class InviteCodeTest {
         assertEquals(code, InviteCode.parse(text.replace("-", "")))
         assertEquals(code, InviteCode.parse("  " + text.replace("-", " ") + " "))
         assertEquals(code, InviteCode.parse(InviteCode.QR_PREFIX + text))
+        assertEquals(code, InviteCode.parse("P2PVID:$text"))
+        assertEquals(code, InviteCode.parse("p2pvid://$text"))
     }
 
     @Test fun lookAlikesMapToDigits() {

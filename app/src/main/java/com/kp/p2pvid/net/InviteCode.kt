@@ -50,7 +50,8 @@ data class InviteCode(val host: String, val port: Int, val secret: ByteArray) {
 
         /** Strip to code characters only (used both for parsing and for live input formatting). */
         fun normalize(input: String): String =
-            input.trim().removePrefix(QR_PREFIX).uppercase()
+            input.trim().let { if (it.startsWith(QR_PREFIX, ignoreCase = true)) it.substring(QR_PREFIX.length) else it }
+                .uppercase()
                 .map {
                     when (it) {
                         'O' -> '0'

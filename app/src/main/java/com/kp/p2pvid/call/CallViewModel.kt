@@ -17,6 +17,7 @@ import com.kp.p2pvid.rtc.VideoFanout
 import com.kp.p2pvid.view.Control
 import com.kp.p2pvid.view.DirectorState
 import com.kp.p2pvid.view.Party
+import com.kp.p2pvid.view.PipAnchor
 import com.kp.p2pvid.view.SpeakerDetector
 import com.kp.p2pvid.view.ViewMode
 import com.kp.p2pvid.view.ViewState
@@ -92,6 +93,27 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
     private val audioRouter = AudioRouter(app)
 
     val lanAddress: String? get() = LanAddress.find()
+
+    /** Where the call screen shows the PiP; the recorder copies it. */
+    @Volatile private var pipAnchor = PipAnchor.DEFAULT
+
+    /** An invite opened from outside the app (a scanned p2pvid: link), waiting to be joined. */
+    private val _pendingInvite = MutableStateFlow<String?>(null)
+    val pendingInvite: StateFlow<String?> = _pendingInvite.asStateFlow()
+
+    fun offerInvite(link: String?) {
+        if (link.isNullOrBlank()) return
+        if (InviteCode.parse(link) == null) return message("That invite link doesn't look right.")
+        if (_ui.value.phase != Phase.IDLE) return message("Already in a call. Hang up first to join another.")
+        _pendingInvite.value = link
+    }
+
+    fun consumeInvite(): String? = _pendingInvite.value.also { _pendingInvite.value = null }
+
+    fun setPipAnchor(a: PipAnchor) {
+        pipAnchor = a
+        recorder?.pipAnchor = a
+    }
 
     init {
         // Live quality changes from settings apply to the running call.
@@ -346,6 +368,7 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleCamera() {
         val on = !_ui.value.camOn
         session?.setCamera(on)
+        recorder?.camOn = on
         _ui.update { it.copy(camOn = on) }
     }
 
@@ -375,6 +398,8 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
         }
         rec.mirrorLocal = ui.frontCamera
         rec.micEnabled = ui.micOn
+        rec.camOn = ui.camOn
+        rec.pipAnchor = pipAnchor
         rec.showOverlay = settings.value.showOverlay
         rec.solo = ui.phase != Phase.IN_CALL
         if (ui.phase == Phase.HOSTING) micTap = MicTap { pcm, rate, ch -> recorder?.onMicAudio(pcm, rate, ch) }

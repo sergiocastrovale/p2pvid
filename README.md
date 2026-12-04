@@ -18,9 +18,9 @@ One device starts a call and gets an invite code. The other enters or scans the 
 
 ## Install
 
-- Download or build `p2pvid-1.0.7-debug.apk` (see [Build](#build)).
+- Download or build `p2pvid-1.0.9-debug.apk` (see [Build](#build)).
 - On the phone, allow installing apps from unknown sources for your browser or file manager.
-- Open the APK and install it. Or, with USB debugging on: `adb install p2pvid-1.0.7-debug.apk`.
+- Open the APK and install it. Or, with USB debugging on: `adb install p2pvid-1.0.9-debug.apk`.
 - Do the same on the second phone.
 - Put both phones on the same Wi-Fi, or connect one to the other's hotspot. Mobile data is not used.
 - Open P2Pvid on both phones and allow camera, microphone and notifications.

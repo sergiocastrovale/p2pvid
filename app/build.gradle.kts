@@ -12,8 +12,8 @@ android {
         applicationId = "com.kp.p2pvid"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.0.7"
+        versionCode = 7
+        versionName = "1.0.9"
     }
 
     buildTypes {

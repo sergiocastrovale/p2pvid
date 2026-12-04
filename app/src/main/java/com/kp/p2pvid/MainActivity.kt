@@ -1,5 +1,6 @@
 package com.kp.p2pvid
 
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.os.Bundle
 import android.view.WindowManager
@@ -25,6 +26,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // Not on recreation: the link was already handled the first time.
+        if (savedInstanceState == null) handleLink(intent)
         setContent {
             val ui by vm.ui.collectAsStateWithLifecycle()
             val settings by vm.settings.collectAsStateWithLifecycle()
@@ -51,5 +54,18 @@ class MainActivity : ComponentActivity() {
 
             P2PTheme { App(vm) }
         }
+    }
+
+    // singleTask: a link opened while the app is running arrives here.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleLink(intent)
+    }
+
+    private fun handleLink(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val data = intent.data ?: return
+        if (data.scheme != "p2pvid") return
+        vm.offerInvite(data.toString())
     }
 }

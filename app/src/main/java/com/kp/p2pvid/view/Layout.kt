@@ -6,15 +6,35 @@ data class Box(val x: Int, val y: Int, val w: Int, val h: Int)
 data class Tile(val party: Party, val box: Box, val isPip: Boolean = false)
 
 /**
+ * Where the PiP sits, as a fraction of the room it can move in: (0, 0) is flush top-left,
+ * (1, 1) flush bottom-right. The call screen reports it (the PiP can be dragged) so the
+ * recording puts the PiP where the screen shows it, whatever the canvas aspect.
+ */
+data class PipAnchor(val fx: Float, val fy: Float) {
+    companion object {
+        val DEFAULT = PipAnchor(0.97f, 0.9f)
+    }
+}
+
+/**
  * One layout function shared by the recorder; the on-screen Compose layout follows the
  * same rules. Tiles are drawn in list order (PiP last, on top). Each tile is center-cropped.
  *
- * - DYNAMIC / LOCKED: main party full canvas, other party as a PiP in the bottom-right corner.
+ * - DYNAMIC / LOCKED: main party full canvas, other party as a PiP placed by [PipAnchor].
  * - DUAL: host left, joiner right, each half of a 16:9 band. On a landscape canvas the band
  *   fills it; on a portrait canvas the band is letterboxed (centered vertically).
  */
 object Layout {
-    fun tiles(view: ViewState, canvasW: Int, canvasH: Int, showPip: Boolean = true): List<Tile> {
+    /** PiP short side = canvas short side / this. The call screen uses the same ratio. */
+    const val PIP_DIVISOR = 3.6f
+
+    fun tiles(
+        view: ViewState,
+        canvasW: Int,
+        canvasH: Int,
+        showPip: Boolean = true,
+        anchor: PipAnchor = PipAnchor.DEFAULT,
+    ): List<Tile> {
         if (view.mode == ViewMode.DUAL) {
             val bandH = if (canvasW >= canvasH) canvasH else canvasW * 9 / 16
             val top = (canvasH - bandH) / 2
@@ -27,16 +47,17 @@ object Layout {
         val main = Tile(view.main, Box(0, 0, canvasW, canvasH))
         if (!showPip) return listOf(main)
         val short = minOf(canvasW, canvasH)
-        val margin = short / 32
-        // PiP keeps the canvas orientation: 1/4 of the short side wide in portrait.
+        // PiP keeps the canvas orientation: 1/3.6 of the short side wide in portrait.
         val pipW: Int
         val pipH: Int
         if (canvasW < canvasH) {
-            pipW = short / 4; pipH = pipW * 16 / 9
+            pipW = (short / PIP_DIVISOR).toInt(); pipH = pipW * 16 / 9
         } else {
-            pipH = short / 4; pipW = pipH * 16 / 9
+            pipH = (short / PIP_DIVISOR).toInt(); pipW = pipH * 16 / 9
         }
-        val pip = Tile(view.main.other, Box(canvasW - pipW - margin, canvasH - pipH - margin, pipW, pipH), isPip = true)
+        val x = ((canvasW - pipW) * anchor.fx.coerceIn(0f, 1f)).toInt()
+        val y = ((canvasH - pipH) * anchor.fy.coerceIn(0f, 1f)).toInt()
+        val pip = Tile(view.main.other, Box(x, y, pipW, pipH), isPip = true)
         return listOf(main, pip)
     }
 

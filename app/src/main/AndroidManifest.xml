@@ -38,6 +38,14 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Invite QR codes read "p2pvid:XXXX-XXXX-XXXX-XXXX"; scanning one with any
+                 camera or QR app opens the app and joins. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="p2pvid" />
+            </intent-filter>
         </activity>
 
         <!-- QR scanner: allow portrait instead of the library's landscape default. -->

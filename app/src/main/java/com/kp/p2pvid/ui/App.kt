@@ -65,6 +65,14 @@ fun App(vm: CallViewModel) {
         }
     }
 
+    // A scanned p2pvid: link: join through the same permission flow as the Join button.
+    val pendingInvite by vm.pendingInvite.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingInvite) {
+        if (pendingInvite == null) return@LaunchedEffect
+        val code = vm.consumeInvite() ?: return@LaunchedEffect
+        if (vm.ui.value.phase == Phase.IDLE) withPermissions { vm.join(code) }
+    }
+
     LaunchedEffect(ui.message) {
         ui.message?.let {
             snackbar.showSnackbar(it)

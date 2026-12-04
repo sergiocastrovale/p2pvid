@@ -47,6 +47,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -200,7 +201,11 @@ private fun NetworkFooter(ip: String?) {
             Spacer(Modifier.width(8.dp))
             Text("No local network. Join Wi-Fi or turn on a hotspot.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         } else {
-            Text("LAN only · $ip", style = MaterialTheme.typography.bodySmall, color = P2PColors.Muted)
+            val context = LocalContext.current
+            val version = remember {
+                runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull()
+            }
+            Text("LAN only · $ip" + (version?.let { " · $it" } ?: ""), style = MaterialTheme.typography.bodySmall, color = P2PColors.Muted)
         }
     }
 }

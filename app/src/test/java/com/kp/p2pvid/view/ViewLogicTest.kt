@@ -99,6 +99,16 @@ class LayoutTest {
         assertTrue(t[1].box.x + t[1].box.w <= 720 && t[1].box.y + t[1].box.h <= 1280)
     }
 
+    @Test fun pipFollowsAnchor() {
+        val v = ViewState(mode = ViewMode.LOCKED, lockTarget = Party.HOST)
+        val topLeft = Layout.tiles(v, 720, 1280, anchor = PipAnchor(0f, 0f))[1].box
+        assertEquals(0, topLeft.x); assertEquals(0, topLeft.y)
+        val bottomRight = Layout.tiles(v, 720, 1280, anchor = PipAnchor(1f, 1f))[1].box
+        assertEquals(720, bottomRight.x + bottomRight.w)
+        assertEquals(1280, bottomRight.y + bottomRight.h)
+        assertEquals((720 / Layout.PIP_DIVISOR).toInt(), bottomRight.w)
+    }
+
     @Test fun dynamicFollowsSpeaker() {
         val t = Layout.tiles(ViewState(mode = ViewMode.DYNAMIC, lockTarget = Party.HOST, speaker = Party.JOINER), 1280, 720)
         assertEquals(Party.JOINER, t[0].party)
