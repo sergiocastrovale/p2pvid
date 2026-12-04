@@ -10,7 +10,9 @@ import android.opengl.GLES20
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
+import com.kp.p2pvid.view.Box
 import com.kp.p2pvid.view.Layout
+import com.kp.p2pvid.view.Tile
 import com.kp.p2pvid.view.Party
 import com.kp.p2pvid.view.ViewState
 import org.webrtc.EglBase
@@ -49,6 +51,8 @@ class Recorder(
     @Volatile var micEnabled: Boolean = true
     /** "Show overlay" setting: draws the light frame around the PiP. Off = video only. */
     @Volatile var showOverlay: Boolean = true
+    /** No peer yet: draw only the local camera, full canvas. */
+    @Volatile var solo: Boolean = false
 
     private val output = MediaOutput.create(context)
     private val muxer = SyncMuxer(output.createMuxer())
@@ -102,7 +106,6 @@ class Recorder(
             drawer = GlRectDrawer()
             frameDrawer = VideoFrameDrawer()
             ready.countDown()
-            gl.post(tick)
         }
         ready.await(2, TimeUnit.SECONDS)
     }
@@ -147,13 +150,20 @@ class Recorder(
         }
     }
 
+    // Must come after `tick` is assigned: Kotlin runs initializers in source order, and
+    // posting it from the first init block (above) posted null, so no frame was ever drawn.
+    init {
+        gl.post(tick)
+    }
+
     private fun composeFrame(nowNs: Long) {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glViewport(0, 0, width, height)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-        for (tile in Layout.tiles(view, width, height)) {
+        val tiles = if (solo) listOf(Tile(self, Box(0, 0, width, height))) else Layout.tiles(view, width, height)
+        for (tile in tiles) {
             val b = tile.box
             val glY = height - b.y - b.h
             if (tile.isPip) {
@@ -206,9 +216,29 @@ class Recorder(
         val mixed = AudioMix.mix(mic, remoteFifo.read(mic.size))
         synchronized(audioLock) {
             if (audioClosed) return
-            if (audioStartUs < 0) audioStartUs = System.nanoTime() / 1000 - baseUs
+            val nowUs = System.nanoTime() / 1000 - baseUs
+            if (audioStartUs < 0) audioStartUs = nowUs
+            fillGap(nowUs - mixed.size * 1_000_000L / AudioMix.RATE)
             queueAudio(mixed, audioStartUs + audioSamplesWritten * 1_000_000L / AudioMix.RATE, eos = false)
             audioSamplesWritten += mixed.size
+            drain(audioEncoder, SyncMuxer.Track.AUDIO, endOfStream = false)
+        }
+    }
+
+    /**
+     * The mic source can pause (handing over from [MicTap] to WebRTC's capture when the
+     * peer joins). Pad with silence so audio stays in sync with the wall-clock video.
+     */
+    private fun fillGap(chunkStartUs: Long) {
+        val writtenUs = audioStartUs + audioSamplesWritten * 1_000_000L / AudioMix.RATE
+        if (chunkStartUs - writtenUs < MAX_GAP_US) return
+        var missing = ((chunkStartUs - writtenUs) * AudioMix.RATE / 1_000_000L).toInt()
+        val silence = ShortArray(1024)
+        while (missing > 0) {
+            val n = minOf(missing, silence.size)
+            queueAudio(if (n == silence.size) silence else ShortArray(n), audioStartUs + audioSamplesWritten * 1_000_000L / AudioMix.RATE, eos = false)
+            audioSamplesWritten += n
+            missing -= n
             drain(audioEncoder, SyncMuxer.Track.AUDIO, endOfStream = false)
         }
     }
@@ -280,7 +310,7 @@ class Recorder(
             runCatching { audioEncoder.release() }
             runCatching { fbos.values.forEach { it.release() } }
             runCatching { drawer.release(); frameDrawer.release(); egl.release() }
-            if (wrote) output.publish() else output.discard()
+            if (wrote) output.publish(System.currentTimeMillis() - output.startedAtMs, width, height) else output.discard()
             onFinished(if (wrote) output.displayName else null, if (wrote) null else (error ?: IllegalStateException("nothing recorded")))
             thread.quitSafely()
         }
@@ -290,6 +320,7 @@ class Recorder(
         private const val TAG = "Recorder"
         const val FPS = 30
         private const val STALE_NS = 1_000_000_000L
+        private const val MAX_GAP_US = 200_000L
     }
 }
 

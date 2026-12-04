@@ -10,6 +10,7 @@ import com.kp.p2pvid.net.AuthException
 import com.kp.p2pvid.net.InviteCode
 import com.kp.p2pvid.net.LanAddress
 import com.kp.p2pvid.net.SignalChannel
+import com.kp.p2pvid.rec.MicTap
 import com.kp.p2pvid.rec.Recorder
 import com.kp.p2pvid.rtc.RtcSession
 import com.kp.p2pvid.rtc.VideoFanout
@@ -19,6 +20,7 @@ import com.kp.p2pvid.view.Party
 import com.kp.p2pvid.view.SpeakerDetector
 import com.kp.p2pvid.view.ViewMode
 import com.kp.p2pvid.view.ViewState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -39,6 +41,10 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.nio.ByteBuffer
 
+/**
+ * HOSTING: the host is already in the call screen with camera, mic and recording live,
+ * waiting for the other device. JOINING: the joiner is reaching the host (home screen).
+ */
 enum class Phase { IDLE, HOSTING, JOINING, CONNECTING, IN_CALL }
 
 data class CallUi(
@@ -82,6 +88,7 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
     private var speaker = SpeakerDetector(Party.JOINER)
     private var disconnectJob: Job? = null
     @Volatile private var recorder: Recorder? = null
+    private var micTap: MicTap? = null
     private val audioRouter = AudioRouter(app)
 
     val lanAddress: String? get() = LanAddress.find()
@@ -98,6 +105,7 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------- setup ----------------
 
+    /** Starts the call right away: camera, mic and every control work before anyone joins. */
     fun host() {
         if (_ui.value.phase != Phase.IDLE) return
         val ip = LanAddress.find()
@@ -105,20 +113,22 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
             message("Not connected to a local network. Join Wi-Fi or turn on a hotspot.")
             return
         }
+        startMedia(Party.HOST, Phase.HOSTING)
         setupJob = viewModelScope.launch {
             try {
                 val srv = withContext(Dispatchers.IO) { ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(0)) } }
                 server = srv
                 val invite = InviteCode.generate(ip, srv.localPort)
-                _ui.value = CallUi(phase = Phase.HOSTING, invite = invite.encode(), self = Party.HOST)
+                _ui.update { it.copy(invite = invite.encode()) }
                 val channel = SignalChannel.accept(srv, invite.secret)
                 closeServer()
-                beginCall(channel, Party.HOST)
+                connect(channel)
+            } catch (e: CancellationException) {
+                closeServer()
+                throw e
             } catch (e: Exception) {
                 closeServer()
-                if (_ui.value.phase == Phase.HOSTING) {
-                    _ui.value = CallUi(message = "Could not start call: ${e.message}")
-                }
+                if (_ui.value.phase == Phase.HOSTING) endCall("Could not start call: ${e.message}")
             }
         }
     }
@@ -134,7 +144,8 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
         setupJob = viewModelScope.launch {
             try {
                 val channel = SignalChannel.connect(invite)
-                beginCall(channel, Party.JOINER)
+                startMedia(Party.JOINER, Phase.CONNECTING)
+                connect(channel)
             } catch (e: AuthException) {
                 _ui.value = CallUi(message = "Wrong invite code.")
             } catch (e: IOException) {
@@ -143,7 +154,9 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Back/cancel while joining. A host that is waiting hangs up instead. */
     fun cancelSetup() {
+        if (session != null) return endCall(null)
         setupJob?.cancel()
         closeServer()
         _ui.value = CallUi()
@@ -154,12 +167,13 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
         server = null
     }
 
-    private fun beginCall(channel: SignalChannel, self: Party) {
+    /** Camera, mic, audio routing and the foreground service; no peer needed yet. */
+    private fun startMedia(self: Party, phase: Phase) {
         val s = settings.value
         director = DirectorState(self)
         speaker = SpeakerDetector(self.other)
         _ui.value = CallUi(
-            phase = Phase.CONNECTING,
+            phase = phase,
             self = self,
             view = ViewState(mode = s.defaultMode, lockTarget = self.other, speaker = self.other),
             frontCamera = s.frontCamera,
@@ -167,15 +181,24 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
         val app = getApplication<Application>()
         CallService.start(app)
         audioRouter.start()
-        val rtc = RtcSession(app, eglBase, channel, isOfferer = self == Party.HOST, viewModelScope, rtcListener, localFeed, remoteFeed)
+        val rtc = RtcSession(app, eglBase, isOfferer = self == Party.HOST, viewModelScope, rtcListener, localFeed, remoteFeed)
         session = rtc
         rtc.start(s.quality, s.frontCamera)
         callJobs += viewModelScope.launch { rtc.frontCamera.collect { f -> _ui.update { it.copy(frontCamera = f) }; recorder?.mirrorLocal = f } }
+        callJobs += viewModelScope.launch { speakerLoop() }
+    }
+
+    /** The other device is on the signaling channel: negotiate media. */
+    private fun connect(channel: SignalChannel) {
+        val rtc = session ?: return channel.close()
+        // Hand the mic back to WebRTC before it starts capturing.
+        stopMicTap()
+        _ui.update { it.copy(phase = Phase.CONNECTING, invite = null) }
+        rtc.connect(channel)
         callJobs += viewModelScope.launch {
             delay(20_000)
             if (_ui.value.phase == Phase.CONNECTING) endCall("Couldn't establish the video connection on this network.")
         }
-        callJobs += viewModelScope.launch { speakerLoop() }
     }
 
     private val rtcListener = object : RtcSession.Listener {
@@ -184,6 +207,7 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
                 when (state) {
                     PeerConnectionState.CONNECTED -> {
                         disconnectJob?.cancel()
+                        recorder?.solo = false
                         _ui.update { it.copy(phase = Phase.IN_CALL, reconnecting = false) }
                     }
                     PeerConnectionState.DISCONNECTED -> {
@@ -203,6 +227,13 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
         override fun onControlOpen() {
             viewModelScope.launch {
                 if (recorder != null) send(Control.Recording(true))
+                // Director switched on while waiting alone: tell the peer now.
+                if (director.isDirector) {
+                    val v = _ui.value.view
+                    send(Control.Director(true, director.epoch))
+                    send(Control.View(v.mode, v.lockTarget))
+                    send(Control.Speaker(v.speaker))
+                }
             }
         }
 
@@ -330,12 +361,12 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun startRecording(landscape: Boolean) {
         val ui = _ui.value
-        if (ui.phase != Phase.IN_CALL) return
+        if (ui.phase != Phase.IN_CALL && ui.phase != Phase.HOSTING) return
         val (w, h) = if (landscape) 1280 to 720 else 720 to 1280
         val rec = try {
             Recorder(getApplication(), eglBase.eglBaseContext, ui.self, w, h, ui.view) { name, err ->
                 viewModelScope.launch {
-                    message(if (name != null) "Saved to Movies/P2Pvid/$name" else "Recording failed: ${err?.message}")
+                    message(if (name != null) "Saved to DCIM/P2Pvid/$name" else "Recording failed: ${err?.message}")
                 }
             }
         } catch (e: Exception) {
@@ -345,6 +376,8 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
         rec.mirrorLocal = ui.frontCamera
         rec.micEnabled = ui.micOn
         rec.showOverlay = settings.value.showOverlay
+        rec.solo = ui.phase != Phase.IN_CALL
+        if (ui.phase == Phase.HOSTING) micTap = MicTap { pcm, rate, ch -> recorder?.onMicAudio(pcm, rate, ch) }
         localFeed.add(rec.localSink)
         remoteFeed.add(rec.remoteSink)
         recorder = rec
@@ -355,11 +388,17 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
     private fun stopRecording() {
         val rec = recorder ?: return
         recorder = null
+        stopMicTap()
         localFeed.remove(rec.localSink)
         remoteFeed.remove(rec.remoteSink)
         rec.stop()
         _ui.update { it.copy(recording = false) }
         send(Control.Recording(false))
+    }
+
+    private fun stopMicTap() {
+        micTap?.stop()
+        micTap = null
     }
 
     // ---------------- teardown ----------------
@@ -368,6 +407,8 @@ class CallViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun endCall(reason: String?) {
         if (session == null && _ui.value.phase == Phase.IDLE) return
+        setupJob?.cancel()
+        closeServer()
         stopRecording()
         send(Control.Bye)
         disconnectJob?.cancel()

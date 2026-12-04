@@ -6,20 +6,21 @@ One device starts a call and gets an invite code. The other enters or scans the 
 
 ## Features
 
-- **Invite code**: 16 characters (`XXXX-XXXX-XXXX-XXXX`), shown with a QR code and Copy/Share buttons. The code contains everything needed to reach the host, so no discovery or server is involved. A wrong code is rejected.
+- **Instant start**: **New call** opens the call screen right away with your camera on. Every control works while you wait: record, mute, camera, view mode, director, settings.
+- **Invite code**: 16 characters (`XXXX-XXXX-XXXX-XXXX`). Tap the invite button in the call controls to show it with a QR code and Copy/Share buttons. The code contains everything needed to reach the host, so no discovery or server is involved. A wrong code is rejected.
 - **View modes**
   - **Dynamic**: whoever is speaking fills the screen; the other person sits in a small draggable window.
   - **Locked**: stays on one person. Tap the small window to lock onto them.
   - **Dual**: both side by side, center-cropped. Landscape only; the app rotates for it.
 - **Director mode**: whoever switches it on controls the view on both screens (mode, who is locked, who is shown as speaker). The other side can take over by switching it on themselves.
-- **Recording**: records what is on screen, including mode changes, with both sides' audio mixed. Saved as MP4 to `Movies/P2Pvid`. The other device shows that you are recording.
+- **Recording**: records what is on screen, including mode changes, with both sides' audio mixed. Saved as MP4 to `DCIM/P2Pvid`. The other device shows that you are recording.
 - **Settings**: outgoing stream quality (360p up to 1080p @ 12 Mbps, applies mid-call), starting view, starting camera, keep screen on, show overlay (turn off for video only: status pills, name tags and the PiP frame appear only when you tap).
 
 ## Install
 
-- Download or build `p2pvid-1.0.1-debug.apk` (see [Build](#build)).
+- Download or build `p2pvid-1.0.7-debug.apk` (see [Build](#build)).
 - On the phone, allow installing apps from unknown sources for your browser or file manager.
-- Open the APK and install it. Or, with USB debugging on: `adb install p2pvid-1.0.1-debug.apk`.
+- Open the APK and install it. Or, with USB debugging on: `adb install p2pvid-1.0.7-debug.apk`.
 - Do the same on the second phone.
 - Put both phones on the same Wi-Fi, or connect one to the other's hotspot. Mobile data is not used.
 - Open P2Pvid on both phones and allow camera, microphone and notifications.

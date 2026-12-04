@@ -72,9 +72,9 @@ fun App(vm: CallViewModel) {
         }
     }
 
-    val inCall = ui.phase == Phase.CONNECTING || ui.phase == Phase.IN_CALL
+    val inCall = ui.phase == Phase.HOSTING || ui.phase == Phase.CONNECTING || ui.phase == Phase.IN_CALL
     BackHandler(enabled = inCall) { confirmLeave = true }
-    BackHandler(enabled = ui.phase == Phase.HOSTING || ui.phase == Phase.JOINING) { vm.cancelSetup() }
+    BackHandler(enabled = ui.phase == Phase.JOINING) { vm.cancelSetup() }
 
     Box(Modifier.fillMaxSize()) {
         if (inCall) {
@@ -102,8 +102,16 @@ fun App(vm: CallViewModel) {
     if (confirmLeave) {
         AlertDialog(
             onDismissRequest = { confirmLeave = false },
-            title = { Text("Leave call?") },
-            text = { Text(if (ui.recording) "The recording will be saved." else "The other device will be disconnected.") },
+            title = { Text(if (ui.phase == Phase.HOSTING) "End call?" else "Leave call?") },
+            text = {
+                Text(
+                    when {
+                        ui.recording -> "The recording will be saved."
+                        ui.phase == Phase.HOSTING -> "The invite code will stop working."
+                        else -> "The other device will be disconnected."
+                    },
+                )
+            },
             confirmButton = {
                 TextButton(onClick = { confirmLeave = false; vm.hangUp() }) {
                     Text("Leave", color = MaterialTheme.colorScheme.error)

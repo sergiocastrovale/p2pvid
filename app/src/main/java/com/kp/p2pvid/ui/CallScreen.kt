@@ -39,6 +39,7 @@ import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MicOff
+import androidx.compose.material.icons.outlined.PersonAdd
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.outlined.Tune
@@ -96,6 +97,9 @@ fun CallScreen(vm: CallViewModel, ui: CallUi, onOpenSettings: () -> Unit) {
         if (ui.phase == Phase.IN_CALL) controlsVisible = false
     }
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val waiting = ui.phase == Phase.HOSTING
+    var showInvite by remember { mutableStateOf(false) }
+    LaunchedEffect(waiting) { if (!waiting) showInvite = false }
     // Overlay (status pills, name tags, PiP frame): always on, or only while controls are shown.
     val overlayVisible = settings.showOverlay || controlsVisible || ui.phase != Phase.IN_CALL
 
@@ -160,10 +164,15 @@ fun CallScreen(vm: CallViewModel, ui: CallUi, onOpenSettings: () -> Unit) {
                 onCam = vm::toggleCamera,
                 onFlip = { vm.switchCamera() },
                 onRecord = ::onRecord,
+                onInvite = if (waiting && ui.invite != null) { { touch(); showInvite = true } } else null,
                 onSettings = onOpenSettings,
                 onHangUp = vm::hangUp,
                 modifier = Modifier.safeDrawingPadding().padding(bottom = 12.dp),
             )
+        }
+
+        if (showInvite && waiting && ui.invite != null) {
+            InviteOverlay(ui.invite, onDismiss = { touch(); showInvite = false })
         }
     }
 }
@@ -180,8 +189,14 @@ private fun Stage(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val w = maxWidth
         val h = maxHeight
-        val dual = ui.view.mode == ViewMode.DUAL
-        val mainParty = if (dual) Party.HOST else ui.view.main
+        // Nobody else here yet: show yourself full screen, no PiP.
+        val solo = ui.phase != Phase.IN_CALL
+        val dual = ui.view.mode == ViewMode.DUAL && !solo
+        val mainParty = when {
+            solo -> ui.self
+            dual -> Party.HOST
+            else -> ui.view.main
+        }
         val secondParty = mainParty.other
         fun mirrorOf(p: Party) = p == ui.self && ui.frontCamera
 
@@ -208,9 +223,11 @@ private fun Stage(
                 IntOffset(x.roundToInt(), y.roundToInt())
             }
             .size(pipW, pipH)
-        val secondModifier = if (dual) {
-            Modifier.width(w / 2).height(bandH).align(Alignment.CenterEnd)
-        } else pipBase
+        val secondModifier = when {
+            solo -> Modifier.size(0.dp) // keep the renderer slot alive for when the peer arrives
+            dual -> Modifier.width(w / 2).height(bandH).align(Alignment.CenterEnd)
+            else -> pipBase
+        }
 
         VideoSurface(vm.eglBase, feedOf(mainParty), mirrorOf(mainParty), overlay = false, modifier = mainModifier)
         VideoSurface(vm.eglBase, feedOf(secondParty), mirrorOf(secondParty), overlay = true, modifier = secondModifier)
@@ -223,7 +240,7 @@ private fun Stage(
                 NameTag("Host", Modifier.align(Alignment.CenterStart).offset(y = bandH / 2 - 28.dp).padding(start = 12.dp))
                 NameTag("Guest", Modifier.align(Alignment.CenterEnd).offset(y = bandH / 2 - 28.dp).padding(end = 12.dp))
             }
-        } else {
+        } else if (!solo) {
             // Touch target over the PiP: drag to move, tap to pin that person.
             Box(
                 pipBase
@@ -276,6 +293,7 @@ private fun StatusChips(ui: CallUi, modifier: Modifier) {
         if (ui.peerRecording) Chip(dot = P2PColors.Rec, text = "Other side is recording")
         if (ui.isFollower) Chip(icon = Icons.Outlined.Movie, text = "Directed by other side")
         if (ui.isDirector) Chip(icon = Icons.Outlined.Movie, text = "You're directing")
+        if (ui.phase == Phase.HOSTING) Chip(dot = Color(0xFFFFC53D), text = "Waiting for the other device…")
         if (ui.reconnecting) Chip(dot = Color(0xFFFFC53D), text = "Reconnecting…")
     }
 }
@@ -303,6 +321,7 @@ private fun Controls(
     onCam: () -> Unit,
     onFlip: () -> Unit,
     onRecord: () -> Unit,
+    onInvite: (() -> Unit)?,
     onSettings: () -> Unit,
     onHangUp: () -> Unit,
     modifier: Modifier = Modifier,
@@ -333,8 +352,9 @@ private fun Controls(
                 if (ui.recording) Icons.Outlined.StopCircle else Icons.Outlined.FiberManualRecord,
                 if (ui.recording) "Stop recording" else "Record",
                 tint = P2PColors.Rec,
-                enabled = ui.phase == Phase.IN_CALL,
+                enabled = ui.phase == Phase.IN_CALL || ui.phase == Phase.HOSTING,
             ) { onRecord() }
+            onInvite?.let { RoundButton(Icons.Outlined.PersonAdd, "Invite", active = true) { it() } }
             RoundButton(Icons.Outlined.Tune, "Settings") { onAny(); onSettings() }
             RoundButton(Icons.Outlined.CallEnd, "Hang up", background = P2PColors.Danger) { onHangUp() }
         }

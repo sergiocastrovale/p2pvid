@@ -46,13 +46,14 @@ import kotlin.math.sqrt
  * One WebRTC call over the LAN. No ICE servers are configured, so only host candidates
  * are gathered and media flows directly between the two devices' LAN addresses.
  *
- * The host (inviter) creates the offer; SDP and ICE travel over the authenticated
- * [SignalChannel]. View/director/recording control goes over a negotiated data channel.
+ * Local media starts in [start], before any peer is known, so the host can see itself,
+ * record and change settings while waiting. [connect] then attaches the authenticated
+ * [SignalChannel]; the host (inviter) creates the offer and SDP + ICE travel over it.
+ * View/director/recording control goes over a negotiated data channel.
  */
 class RtcSession(
     private val context: Context,
     private val eglBase: EglBase,
-    private val signal: SignalChannel,
     private val isOfferer: Boolean,
     private val scope: CoroutineScope,
     private val listener: Listener,
@@ -81,6 +82,7 @@ class RtcSession(
     private var quality = Quality.MEDIUM
     private var captureRunning = false
     private var readJob: Job? = null
+    @Volatile private var signal: SignalChannel? = null
 
     private val pendingIce = mutableListOf<IceCandidate>()
     private var remoteDescriptionSet = false
@@ -148,9 +150,14 @@ class RtcSession(
         })
 
         createLocalMedia(front)
-        readJob = scope.launch(Dispatchers.IO) { readSignals() }
+    }
+
+    /** Attach the signaling channel to the other device and start negotiating. Call once, after [start]. */
+    fun connect(channel: SignalChannel) {
+        signal = channel
+        readJob = scope.launch(Dispatchers.IO) { readSignals(channel) }
         if (isOfferer) scope.launch {
-            runCatching { negotiateAsOfferer() }.onFailure { Log.e(TAG, "offer failed", it) }
+            runCatching { negotiateAsOfferer(channel) }.onFailure { Log.e(TAG, "offer failed", it) }
         }
     }
 
@@ -186,13 +193,13 @@ class RtcSession(
 
     // ---- signaling ----
 
-    private suspend fun negotiateAsOfferer() {
+    private suspend fun negotiateAsOfferer(signal: SignalChannel) {
         val offer = createSdp(offer = true)
         setSdp(local = true, offer)
         signal.send(JSONObject().put("t", "offer").put("sdp", offer.description))
     }
 
-    private suspend fun readSignals() {
+    private suspend fun readSignals(signal: SignalChannel) {
         try {
             while (true) {
                 val msg = signal.receive()
@@ -254,7 +261,7 @@ class RtcSession(
         override fun onIceCandidate(c: IceCandidate) {
             scope.launch {
                 runCatching {
-                    signal.send(JSONObject().put("t", "ice").put("mid", c.sdpMid).put("idx", c.sdpMLineIndex).put("c", c.sdp))
+                    signal?.send(JSONObject().put("t", "ice").put("mid", c.sdpMid).put("idx", c.sdpMLineIndex).put("c", c.sdp))
                 }
             }
         }
@@ -358,7 +365,7 @@ class RtcSession(
      */
     fun close() {
         readJob?.cancel()
-        signal.close()
+        signal?.close()
         val local = _localVideo.value
         val remote = _remoteVideo.value
         _localVideo.value = null
